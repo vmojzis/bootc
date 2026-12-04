@@ -74,23 +74,59 @@ fn get_current_security_context() -> Result<String> {
 /// contexts unknown to the current policy. In SELinux terms this capability is
 /// gated under `mac_admin` (admin control over SELinux state), and in the Fedora
 /// policy at least it's part of `install_t`.
+///
+/// We ask the policy directly via `security_compute_av()` (querying the current
+/// context against itself for `capability2`/`mac_admin`) instead of probing with
+/// `chcon` to a type which does not exist in the policy. The latter makes the
+/// kernel emit `SELINUX_ERR ... invalid_context=...` records, and when the
+/// permission is missing it also logs an AVC denial, which makes a read-only
+/// command look like a policy problem. The access vector query is read-only and
+/// does not audit a successful decision.
+///
+/// See <https://github.com/bootc-dev/bootc/issues/1434>.
+#[cfg(feature = "selinux")]
 #[context("Testing install_t")]
 fn test_install_t() -> Result<bool> {
-    let tmpf = tempfile::NamedTempFile::new()?;
-    // Our implementation here writes a label which is always unknown to the current policy
-    // to verify that we have the capability to do so.
-    let st = Command::new("chcon")
-        .args(["-t", "invalid_bootcinstall_testlabel_t"])
-        .arg(tmpf.path())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    Ok(st.success())
+    // In permissive mode (or with SELinux not running) the policy decision
+    // below is not enforced, so arbitrary labels can be written regardless.
+    if selinux::current_mode() != selinux::SELinuxMode::Enforcing {
+        tracing::debug!("SELinux is not enforcing; assuming install_t capabilities");
+        return Ok(true);
+    }
+    let current = selinux::SecurityContext::current(false)
+        .context("Reading the current SELinux context")?;
+    let class = selinux::SecurityClass::from_name("capability2")
+        .context("Looking up the SELinux capability2 class")?;
+    let mac_admin = class
+        .access_vector_bit("mac_admin")
+        .context("Looking up the SELinux capability2 mac_admin permission")?;
+    // Capability checks use the process's own SID as both the source and the
+    // target of the access vector query.
+    match current.query_access_decision(&current, class, mac_admin) {
+        Ok(avd) => Ok(avd.allowed & mac_admin != 0),
+        // The query itself requires `security:compute_av`. If a domain does not
+        // have it, err on the side of caution and let the caller try the
+        // relabel-and-reexec path, which also produces a useful error if it
+        // cannot enter install_t.
+        Err(e) => {
+            tracing::debug!("Failed to query SELinux policy for capability2 mac_admin: {e:#}");
+            Ok(false)
+        }
+    }
+}
+
+/// Without the `selinux` feature, bootc treats SELinux as disabled and never
+/// reaches this check.
+#[cfg(not(feature = "selinux"))]
+#[context("Testing install_t")]
+fn test_install_t() -> Result<bool> {
+    Ok(false)
 }
 
 /// Ensure that the current process has the capability to write SELinux security
 /// contexts unknown to the current policy.
 ///
-/// See [`test_install_t`] above for how we check for that capability.
+/// See [`test_install_t`] above for how we query that capability.
 ///
 /// In the general case of both upgrade or install, we may e.g. jump major versions
 /// or even operating systems, and we need the ability to write arbitrary labels.
