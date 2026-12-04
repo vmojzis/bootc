@@ -70,6 +70,35 @@ fn get_current_security_context() -> Result<String> {
     std::fs::read_to_string(SELF_CURRENT).with_context(|| format!("Reading {SELF_CURRENT}"))
 }
 
+/// `CAP_MAC_ADMIN`; see `linux/capability.h`.
+#[cfg(feature = "selinux")]
+const CAP_MAC_ADMIN: u32 = 33;
+
+/// Whether `CAP_MAC_ADMIN` is in this thread's effective capability set.
+///
+/// A `capable(CAP_MAC_ADMIN)` check requires both this and the SELinux
+/// `capability2`/`mac_admin` permission, so the policy query alone is not
+/// sufficient: a unit whose `CapabilityBoundingSet=` drops `CAP_MAC_ADMIN`
+/// still gets `allowed` from the policy.
+#[cfg(feature = "selinux")]
+fn effective_cap_mac_admin() -> Result<bool> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("Reading /proc/self/status")?;
+    parse_cap_eff(&status)
+}
+
+/// Parse the `CapEff` field of `/proc/self/status`.
+#[cfg(feature = "selinux")]
+fn parse_cap_eff(status: &str) -> Result<bool> {
+    let hex = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .context("No CapEff field in /proc/self/status")?
+        .trim();
+    let caps = u64::from_str_radix(hex, 16).context("Parsing CapEff")?;
+    Ok(caps & (1u64 << CAP_MAC_ADMIN) != 0)
+}
+
 /// Check if the current process has the capability to write SELinux security
 /// contexts unknown to the current policy. In SELinux terms this capability is
 /// gated under `mac_admin` (admin control over SELinux state), and in the Fedora
@@ -92,6 +121,10 @@ fn test_install_t() -> Result<bool> {
     if selinux::current_mode() != selinux::SELinuxMode::Enforcing {
         tracing::debug!("SELinux is not enforcing; assuming install_t capabilities");
         return Ok(true);
+    }
+    if !effective_cap_mac_admin()? {
+        tracing::debug!("Lacking CAP_MAC_ADMIN in the effective capability set");
+        return Ok(false);
     }
     let current = selinux::SecurityContext::current(false)
         .context("Reading the current SELinux context")?;
@@ -805,5 +838,18 @@ mod tests {
                 *expected_type
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "selinux")]
+    fn test_parse_cap_eff() {
+        // CAP_MAC_ADMIN is bit 33.
+        assert!(parse_cap_eff("CapEff:\t000001ffffffffff\n").unwrap());
+        assert!(parse_cap_eff("CapEff:\t0000000200000000\n").unwrap());
+        assert!(!parse_cap_eff("CapEff:\t00000001ffffffff\n").unwrap());
+        assert!(!parse_cap_eff("CapEff:\t0000000000000000\n").unwrap());
+        // Only CapEff matters.
+        assert!(parse_cap_eff("CapPrm:\t000001ffffffffff\nCapEff:\t0000000200000000\n").unwrap());
+        assert!(parse_cap_eff("CapPrm:\t000001ffffffffff\n").is_err());
     }
 }
